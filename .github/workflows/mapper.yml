@@ -1,0 +1,54 @@
+name: OWASP crAPI mapped gate
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: crapi-demo
+jobs:
+  scan:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ASPM and resolve OWASP image
+        run: |
+          pip install PyYAML https://github.com/accuknox/aspm-scanner-cli/releases/download/v0.17.0/accuknox_aspm_scanner-0.17.0-py3-none-any.whl
+          accuknox-aspm-scanner tool install --type container
+          docker pull crapi/crapi-identity:latest
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' crapi/crapi-identity:latest)
+          [[ "$digest" =~ ^crapi/crapi-identity@sha256:[0-9a-f]{64}$ ]]
+          echo "IMAGE=$digest" >> "$GITHUB_ENV"
+          echo "Scanning $digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Map original Rego to native policies
+        run: |
+          python3 mapper.py container.rego --repository "$GITHUB_REPOSITORY" --branch main --output mapped
+          cat mapped/*.yaml
+      - name: Register or reuse policies, scan, upload and enforce
+        env:
+          ACCUKNOX_ENDPOINT: cspm.demo.accuknox.com
+          ACCUKNOX_LABEL: mappercontainer
+          VC_WORKSPACE_ID: ${{ secrets.VC_WORKSPACE_ID }}
+          ACCUKNOX_TOKEN: ${{ secrets.ACCUKNOX_TOKEN }}
+          ACCUKNOX_GATE_TOKEN: ${{ secrets.ACCUKNOX_GATE_TOKEN }}
+        run: |
+          python3 adapter.py scan --type image --source "$IMAGE" --policy container.rego --repository "$GITHUB_REPOSITORY" --branch main --register --execute --output result.json
+      - name: Summarize the native gate
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          p = pathlib.Path("result.json")
+          if p.exists():
+              r = json.loads(p.read_text())
+              gate = r['native_gate']
+              print("Run", gate["response"].get("cli_id"))
+              print("Native exit", gate["exit_code"], "PoC exit", r["compat_exit_code"])
+              print("Mapped block reasons", len(r["mapped_blocking_reasons"]))
+          else:
+              print("No complete gate evidence. Review the first failed step.")
+          PY
